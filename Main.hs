@@ -2,14 +2,19 @@
 module Main where
 
 import SDL
+import SDL.Raw(setWindowSize, getWindowFlags)
+import SDL.Raw.Enum
+import qualified SDL.Internal.Types as RT
 import System.Environment(getArgs)
 import System.Console.GetOpt
 import qualified Control.Monad.State as M
 import qualified Data.ByteString as B
+import qualified Data.Vector as V
 import Data.Bits
 import Data.Word(Word8, Word16)
 import Foreign.Ptr(Ptr, castPtr, plusPtr)
 import Foreign.Marshal.Array(pokeArray)
+import Foreign.Storable(pokeElemOff)
 
 data Options = Options {
     optHelp :: Bool 
@@ -36,7 +41,7 @@ main = do
             files <- mapM B.readFile p
             doShow files
 
-type ZXScreen = [[Word8]] 
+type ZXScreen = V.Vector Int
 type ZXScreens = (ZXScreen, ZXScreen)
 pixel_format = RGB444
     
@@ -51,10 +56,11 @@ data ShowState = NewShowState { showStateScreens :: [ZXScreens]
 doShow :: [B.ByteString] -> IO ()
 doShow files = do
     initializeAll
-    let im_factor = 3
+    let im_factor = 2
+    let initialSize = V2 (fromIntegral $ 256*im_factor) (fromIntegral $ 192*im_factor)
     let screens = map readScreen files
     surfaces <- makeSurface im_factor $ head screens
-    window <- createWindow "ZX-Spectrum screens viewer" defaultWindow {windowResizable = True, windowInitialSize = V2 768 576}
+    window <- createWindow "ZX-Spectrum screens viewer" defaultWindow {windowResizable = True, windowInitialSize = initialSize}
     M.execStateT mainLoop $ NewShowState screens surfaces 0 im_factor False window
     destroyWindow window
 
@@ -64,17 +70,18 @@ readScreen bs = (makeScreen False, makeScreen True)
         (pixels, attrs) = B.splitAt 6144 bs
         pixel x y = B.index pixels $ x + 256 * (y .&. 7) + 32 * (7 .&. shiftR y 3) + 2048 * shiftR y 6
         attr x y = B.index attrs $ x + 32 * (7 .&. shiftR y 3) + 256 * shiftR y 6
-        makeScreen:: Bool -> [[Word8]]
-        makeScreen flash = [ [ b + (if testBit v s `xor` (f .&. flash) then i else p)
-                             | x <- [0..31]
-                             , s <- [7,6..0]
-                             , let a = attr x y
-                             , let v = pixel x y
-                             , let (f, b, p, i) = (testBit a 7, 8 .&. shiftR a 3, 7 .&. shiftR a 3, 7 .&. a)
-                             ] | y <- [0..191]
-                           ]
-
-makeSurface :: Int -> ZXScreens -> IO (Surface, Surface)
+        makeScreen:: Bool -> ZXScreen
+        makeScreen flash = V.generate 0xc000 $ makePixel flash
+        makePixel flash offset = fromIntegral $ b + (if testBit v s `xor` (f .&. flash) then i else p)
+            where
+                (y, x') = offset `divMod` 256
+                (x, s') = x' `divMod` 8
+                s = 7 - s'
+                a = attr x y
+                v = pixel x y
+                (f, b, p, i) = (testBit a 7, 8 .&. shiftR a 3, 7 .&. shiftR a 3, 7 .&. a)
+        
+makeSurface :: M.MonadIO m => Int -> ZXScreens -> m(Surface, Surface)
 makeSurface m_factor (scr1, scr2) = do
     s1 <- doCreateRGBSurface
     s2 <- doCreateRGBSurface
@@ -82,24 +89,25 @@ makeSurface m_factor (scr1, scr2) = do
     screenToSurface s2 scr2
     return (s1, s2)
         where 
-            doCreateRGBSurface = createRGBSurface (V2 (fromIntegral w) (fromIntegral h) ) pixel_format
-            screenToSurface :: Surface -> ZXScreen -> IO ()
+            (w, h) = (256, 192)
+            doCreateRGBSurface = createRGBSurface (V2 (fromIntegral $ w * m_factor) (fromIntegral $ h * m_factor) ) pixel_format
+            screenToSurface ::M.MonadIO m => Surface -> ZXScreen -> m ()
             screenToSurface surface screen = do
                 (ps, _) <- pixelFormatToMasks pixel_format
                 let pixel_size = (fromIntegral ps + 7) `div` 8
                 let w' = fromIntegral $ (w+3) `div` 4 * 4
+                let y_step = w' * m_factor
+                
                 lockSurface surface
                 p <- castPtr <$> surfacePixels surface
-
-                let pixel_data = zip [0..] $ concatMap (replicate m_factor) [concatMap (replicate m_factor)  l | l <- screen]
-                M.forM_ pixel_data $ \(i,l) -> pokeArray (p `plusPtr` (i*w'*pixel_size) ) $ convertLine i l
+                M.forM_ [ (x, y, w, h) | y<-[0..191], x<-[0..255], h <- [0..m_factor-1], w <- [0..m_factor-1]]  $ \(x,y,w,h) -> do 
+                    let b' = screen V.! (y*256+x)
+                    let b = if h == m_factor - 1 then convert_s_table !! b' else convert_table !! b'
+                    M.liftIO $ pokeElemOff p ((y*m_factor+h)*y_step+x*m_factor+w) b
                 unlockSurface surface
                 
-            (w, h) = (256*m_factor, 192*m_factor)
             convert_table = [b*y+g*16*y+r*256*y | y<-[12,15], g <-[0,1],r<-[0,1], b<-[0,1]] :: [Word16]
             convert_s_table = [b*y+g*16*y+r*256*y | y<-[9,12], g <-[0,1],r<-[0,1], b<-[0,1]] :: [Word16]
-            convertLine i l =  map (if i `mod` m_factor == 1 then (convert_table!!) else (convert_s_table!!)) $ map fromIntegral l
-
 
 mainLoop :: M.StateT ShowState IO ()
 mainLoop = do
@@ -111,14 +119,28 @@ handleEvent :: Event -> M.StateT ShowState IO Bool
 handleEvent event = 
     case eventPayload event of
         KeyboardEvent keyboardEvent ->
-            if keyboardEventKeyMotion keyboardEvent == Pressed then
-                if keysymKeycode (keyboardEventKeysym keyboardEvent) == KeycodeSpace
-                   then do
-                       doDraw
-                       return False
-                   else 
-                        return $ keysymKeycode (keyboardEventKeysym keyboardEvent) `elem` [KeycodeQ, KeycodeEscape]
-                else return False
+            if keyboardEventKeyMotion keyboardEvent == Pressed 
+               then
+                    case keysymKeycode (keyboardEventKeysym keyboardEvent) of
+                        KeycodeSpace -> do
+                            doDraw
+                            return False
+                        KeycodeQ -> return True
+                        KeycodeEscape -> return True
+                        Keycode1 -> do
+                            changeMFactor 1
+                            return False
+                        Keycode2 -> do
+                            changeMFactor 2
+                            return False
+                        Keycode3 -> do
+                            changeMFactor 3
+                            return False
+                        Keycode4 -> do
+                            changeMFactor 4
+                            return False
+                        _ -> return False
+               else return False
         QuitEvent ->
             return True
         WindowExposedEvent ed -> do
@@ -130,10 +152,31 @@ handleEvent event =
 doDraw :: M.StateT ShowState IO ()    
 doDraw = do
     state <- M.get
-    let w = showStateWindow state
+    let window = showStateWindow state
     let (s1, s2) = showStateSurfaces state
     let f = showStateFlash state
+    let factor = fromIntegral $ showStateFactor state
     let p = if f then s1 else s2
-    s <- getWindowSurface w
-    surfaceBlitScaled p Nothing s Nothing
-    updateWindowSurface w
+    s <- getWindowSurface window
+    surfaceFillRect s Nothing $ V4 0 0 0 255
+    V2 w h <- surfaceDimensions s
+    let (x, y) = ((w - 256*factor) `div` 2, (h - 192*factor) `div` 2)
+    surfaceBlit p Nothing s (Just $ P $ V2 x y)
+    updateWindowSurface window
+    
+changeMFactor :: Int -> M.StateT ShowState IO ()
+changeMFactor new_factor = do
+    state <- M.get
+    let (os1, os2) = showStateSurfaces state
+    freeSurface os1
+    freeSurface os2
+    let i = showStateIndex state
+    let scr = showStateScreens state !! i
+    ns <- makeSurface new_factor scr
+    let RT.Window window = showStateWindow state
+    flags <- getWindowFlags window
+    M.unless (flags .&. SDL_WINDOW_MAXIMIZED /=0) $ setWindowSize window (fromIntegral $ 256*new_factor) (fromIntegral $ 192*new_factor)
+    M.modify $ \x -> x{ showStateFactor = new_factor
+                      , showStateSurfaces = ns}
+    doDraw
+    
