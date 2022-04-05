@@ -56,7 +56,7 @@ data ShowState = NewShowState { showStateScreens :: [ZXScreens]
 doShow :: [B.ByteString] -> IO ()
 doShow files = do
     initializeAll
-    let im_factor = 2
+    let im_factor = 3
     let initialSize = V2 (fromIntegral $ 256*im_factor) (fromIntegral $ 192*im_factor)
     let screens = map readScreen files
     surfaces <- makeSurface im_factor $ head screens
@@ -100,10 +100,12 @@ makeSurface m_factor (scr1, scr2) = do
                 
                 lockSurface surface
                 p <- castPtr <$> surfacePixels surface
-                M.forM_ [ (x, y, w, h) | y<-[0..191], x<-[0..255], h <- [0..m_factor-1], w <- [0..m_factor-1]]  $ \(x,y,w,h) -> do 
+                M.forM_ [ (x, y) | y<-[0..191], x<-[0..255]]  $ \(x,y) -> do 
                     let b' = screen V.! (y*256+x)
-                    let b = if h == m_factor - 1 then convert_s_table !! b' else convert_table !! b'
-                    M.liftIO $ pokeElemOff p ((y*m_factor+h)*y_step+x*m_factor+w) b
+                    let xy = x*m_factor + y*m_factor*y_step
+                    M.forM_ [(w,h) | h <- [0..m_factor-1], w <- [0..m_factor-1] ] $ \(w,h) -> do
+                        let b = if h == m_factor - 1 then convert_s_table !! b' else convert_table !! b'
+                        M.liftIO $ pokeElemOff p (xy+h*y_step+w) b
                 unlockSurface surface
                 
             convert_table = [b*y+g*16*y+r*256*y | y<-[12,15], g <-[0,1],r<-[0,1], b<-[0,1]] :: [Word16]
