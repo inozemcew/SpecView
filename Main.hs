@@ -16,16 +16,19 @@ import Foreign.Ptr(Ptr, castPtr, plusPtr)
 import Foreign.Marshal.Array(pokeArray)
 import Foreign.Storable(pokeElemOff)
 
-data Options = Options {
-    optHelp :: Bool 
-} deriving (Eq, Show)
+data Options = Options 
+    { optHelp :: Bool 
+    , optSize :: String
+    } deriving (Eq, Show)
 
-defaultOptions = Options { 
-    optHelp = False
-}
+defaultOptions = Options 
+    { optHelp = False
+    , optSize = "3"
+    }
 
 optDefs :: [ OptDescr (M.State Options () ) ]
 optDefs = [ Option "h?" ["help","info"] (NoArg (M.modify $ \x -> x{optHelp = True})) "Print this help message"
+          , Option "s" ["size"] (ReqArg (\s -> M.modify $ \x -> x{optSize = s}) "SIZE(1-4)") "Initial size factor"
           ]
 
 main :: IO ()
@@ -35,11 +38,12 @@ main = do
     let opts = M.execState (sequence_ o) defaultOptions
     let needHelp = optHelp opts || (not.null) e || null p
     if needHelp
-       then
+        then
             putStrLn $ usageInfo "Program help" optDefs
-       else do
+        else do
             files <- mapM B.readFile p
-            doShow files
+            let im_factor = let vs = reads (optSize opts); v = fst $ head vs in if null vs || v<1 || v>4 then 3 else v
+            doShow files im_factor
 
 type ZXScreen = V.Vector Int
 type ZXScreens = (ZXScreen, ZXScreen)
@@ -53,10 +57,10 @@ data ShowState = NewShowState { showStateScreens :: [ZXScreens]
                               , showStateWindow :: Window
                               }
 
-doShow :: [B.ByteString] -> IO ()
-doShow files = do
+doShow :: [B.ByteString] -> Int -> IO ()
+doShow files  im_factor = do
     initializeAll
-    let im_factor = 3
+    --let im_factor = 3
     let initialSize = V2 (fromIntegral $ 256*im_factor) (fromIntegral $ 192*im_factor)
     let screens = map readScreen files
     surfaces <- makeSurface im_factor $ head screens
@@ -103,7 +107,7 @@ makeSurface m_factor (scr1, scr2) = do
                     let b' = screen V.! (y*256+x)
                     let xy = x*m_factor + y*m_factor*y_step
                     M.forM_ [(w,h) | h <- [0..m_factor-1], w <- [0..m_factor-1] ] $ \(w,h) -> do
-                        let b = if h == m_factor - 1 then convert_s_table !! b' else convert_table !! b'
+                        let b = if h > 0 && h == m_factor - 1 then convert_s_table !! b' else convert_table !! b'
                         M.liftIO $ pokeElemOff p (xy+h*y_step+w) b
                 unlockSurface surface
                 
