@@ -72,11 +72,10 @@ readScreen bs = (makeScreen False, makeScreen True)
         attr x y = B.index attrs $ x + 32 * (7 .&. shiftR y 3) + 256 * shiftR y 6
         makeScreen:: Bool -> ZXScreen
         makeScreen flash = V.generate 0xc000 $ makePixel flash
-        makePixel flash offset = fromIntegral $ b + (if testBit v s `xor` (f .&. flash) then i else p)
+        makePixel flash offset = fromIntegral $ b + (if testBit v (7 - s) `xor` (f .&. flash) then i else p)
             where
                 (y, x') = offset `divMod` 256
-                (x, s') = x' `divMod` 8
-                s = 7 - s'
+                (x, s) = x' `divMod` 8
                 a = attr x y
                 v = pixel x y
                 (f, b, p, i) = (testBit a 7, 8 .&. shiftR a 3, 7 .&. shiftR a 3, 7 .&. a)
@@ -141,6 +140,12 @@ handleEvent event =
                         Keycode4 -> do
                             changeMFactor 4
                             return False
+                        KeycodeLeft -> do
+                            prevImage
+                            return False
+                        KeycodeRight -> do
+                            nextImage
+                            return False
                         _ -> return False
                else return False
         QuitEvent ->
@@ -168,17 +173,31 @@ doDraw = do
     
 changeMFactor :: Int -> M.StateT ShowState IO ()
 changeMFactor new_factor = do
+    M.modify $ \x -> x { showStateFactor = new_factor }
+    replaceSurface
+    
+replaceSurface :: M.StateT ShowState IO ()
+replaceSurface = do
     state <- M.get
     let (os1, os2) = showStateSurfaces state
-    freeSurface os1
-    freeSurface os2
     let i = showStateIndex state
     let scr = showStateScreens state !! i
-    ns <- makeSurface new_factor scr
+    let factor = showStateFactor state
+    freeSurface os1
+    freeSurface os2
+    ns <- makeSurface factor scr
     let RT.Window window = showStateWindow state
     flags <- getWindowFlags window
-    M.unless (flags .&. SDL_WINDOW_MAXIMIZED /=0) $ setWindowSize window (fromIntegral $ 256*new_factor) (fromIntegral $ 192*new_factor)
-    M.modify $ \x -> x{ showStateFactor = new_factor
-                      , showStateSurfaces = ns}
+    M.unless (flags .&. SDL_WINDOW_MAXIMIZED /=0) $ setWindowSize window (fromIntegral $ 256*factor) (fromIntegral $ 192*factor)
+    M.modify $ \x -> x{ showStateSurfaces = ns }
     doDraw
-    
+
+nextImage :: M.StateT ShowState IO ()
+nextImage = do
+    M.modify $ \x -> let i = showStateIndex x in if  i < length (showStateScreens x) - 1  then x{ showStateIndex = i+1 } else x
+    replaceSurface
+
+prevImage :: M.StateT ShowState IO ()
+prevImage = do
+    M.modify $ \x -> let i = showStateIndex x in if i > 0 then x{ showStateIndex = i-1 } else x
+    replaceSurface
